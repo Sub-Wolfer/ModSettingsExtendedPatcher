@@ -165,6 +165,10 @@ RESET_MS = 3000     # a second Y / Home within this many ms after the first rese
 RTG_HINT_Y = 20     # Real-Time Graphics merge: its "[ T ] TOGGLE TRANSPARENCY" hint moves from the bottom right (y 1005) to the top right
 MENU_FPS = 240      # SWF frame rate: the menu redraws every game frame up to this (follows the monitor with VSync)
 TIMELINE_FPS = 30   # the game's own frame rate for this menu: timeline animations keep this speed (fmlGov)
+GAME_USE_ACTION, GAME_HIDE_ACTION = 2, 67   # IngameMenu.ACTION_USE ("E Select"), ACTION_TOGGLE_HIDE ("X Toggle Hide Menu")
+HINT_DELAY_MS = 100  # Mods list: row prompts wait until the mouse rests this long
+HINT_FADE_MS = 120   # ... then the bar fades in over this many ms (only when they changed)
+HINT_MOUSE_MS = 600  # a prompt change within this long of the last mouse movement counts as mouse-made (fades)
 
 
 def op_name(ins):
@@ -363,6 +367,7 @@ def patch_abc(abc):
     s_ar_id, s_ar_lab, s_ar_typ, s_ar_kind = string('id'), string('label'), string('type'), string('fmlKind')
     s_hline, s_ln_nbsp, s_ln_un = string('-\x01-'), string('\u00a0'), string('unavailable')   # fmlHdr of the line above Back
     s_addcat, s_delcat, s_hv1 = string('Add Category'), string('Delete Category'), string('<font color="#FFFFFF">  -  ')
+    s_delw, s_slash = string('Delete'), string('/')
     m_wheel, m_follow = nm('fmlWheel'), nm('fmlFollowSel')
     spriteC = c.used_mn('Sprite', ('constructprop',))
     gfx = pubn('graphics')
@@ -697,7 +702,12 @@ def patch_abc(abc):
         ('GR', 'getlocal0'), L('getlocal', 7), L('initproperty', fmlGapR),
         L('getlocal0'), L('getlocal', 8), L('initproperty', fmlGapC),
         L('getlocal0'), L('pushtrue'), L('initproperty', fmlRegap),
-        ('GP', 'pushbyte', 255), L('setlocal', 13),
+        # rows in view: vis = min(per, maxRows); the rest scrolls (set before fmlStrip, which reads it)
+        ('GP', 'getlocal', 10), L('setlocal', 14),
+        L('getlocal', 14), L('getlocal', 7), L('ifngt', 'V1'),
+        L('getlocal', 7), L('setlocal', 14),
+        ('V1', 'getlocal0'), L('getlocal', 14), L('initproperty', fmlVis),
+        L('pushbyte', 255), L('setlocal', 13),
         L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('iflt', 'NL'),
         L('getlocal0'), L('getproperty', locked), L('getlocal', 10), L('divide'), L('convert_i'), L('setlocal', 13),
         # the dark strip behind the list spans every shown column
@@ -707,11 +717,6 @@ def patch_abc(abc):
         L('getlocal0'), L('getlocal', 9), L('getlocal', 13), L('pushbyte', 0), L('iflt', 'SH'),
         L('pop'), L('pushbyte', 1),
         ('SH', 'initproperty', fmlShown),
-        # rows in view: vis = min(per, maxRows); the rest scrolls
-        L('getlocal', 10), L('setlocal', 14),
-        L('getlocal', 14), L('getlocal', 7), L('ifngt', 'V1'),
-        L('getlocal', 7), L('setlocal', 14),
-        ('V1', 'getlocal0'), L('getlocal', 14), L('initproperty', fmlVis),
         L('getlocal0'), L('getlocal', 6), L('initproperty', fmlRowH),
         L('getlocal', 10), L('getlocal', 14), L('subtract'), L('convert_i'), L('setlocal', 16),
         # keyboard / pad moved the selection: bring its row into view
@@ -931,9 +936,11 @@ def patch_abc(abc):
         ('FN', 'inclocal_i', 2),
         L('jump', 'FL'),
         ('GOT', 'getlocal0'), L('getproperty', fmlBg), L('iffalse', 'END'),
-        # 2 = extra width on the right: column mode (fmlCnt is 0 in the vanilla layout) with no settings page open
+        # 2 = extra width on the right (the scroll bar's room): column mode (fmlCnt is 0 in the vanilla layout), rows
+        # scrolled out of view (fmlPer > fmlVis, as in fmlBar), no settings page open
         L('pushbyte', 0), L('setlocal2'),
         L('getlocal0'), L('getproperty', fmlCnt), L('pushbyte', 0), L('ifngt', 'NX'),
+        L('getlocal0'), L('getproperty', fmlPer), L('getlocal0'), L('getproperty', fmlVis), L('ifngt', 'NX'),
         L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('ifge', 'NX'),
         L('pushshort', STRIP_EXTRA), L('setlocal2'),
         ('NX', 'getlocal1'), L('pushbyte', 1), L('ifgt', 'S9'),
@@ -1857,8 +1864,8 @@ def patch_abc(abc):
     # fmlKey(e) - Mods list with the focus: R3 / Tab cycles the sort; RT / Space turns the headers on or off
     # (A to Z and By category only; the game's dialogs take Space before this runs); X / Insert moves the selected
     # mod to the next category (By category only); Y / Home resets the categories (By category only, twice);
-    # letters and digits type a search (E only once
-    # one is typed: before that E opens the entry), Backspace deletes the last one, Delete clears it, Enter opens the
+    # letters and digits type a search (E too: it never opens the entry here, so names with E can be typed; click,
+    # Enter or A open it), Backspace deletes the last one, Delete clears it, Enter opens the
     # entry while a search is typed. 0 = not ours, 1 = handled, 2 = open the entry.   2 details, 3 code, 5 value
     # Each key acts on its release, but only after the list saw that key's press: Alt-Tab (Steam Input switching between
     # pad and keyboard) sends lone releases that used to favorite / hide rows by themselves. fmlPrs = {code: true}
@@ -1993,9 +2000,7 @@ def patch_abc(abc):
         L('pushbyte', 2), L('returnvalue'),
         ('LTR', 'getlocal3'), L('pushbyte', 65), L('iflt', 'DIG'),
         L('getlocal3'), L('pushbyte', 90), L('ifgt', 'NUM'),
-        L('getlocal3'), L('pushbyte', 69), L('ifne', 'LET'),
-        L('getlocal0'), L('getproperty', fmlSearch), L('convert_s'), L('pushstring', s_empty), L('ifeq', 'NO'),
-        ('LET', 'getlocal3'), L('pushbyte', 65), L('subtract'), L('convert_i'), L('setlocal3'),
+        L('getlocal3'), L('pushbyte', 65), L('subtract'), L('convert_i'), L('setlocal3'),
         L('jump', 'ADD'),
         ('DIG', 'getlocal3'), L('pushbyte', 48), L('iflt', 'BS'),
         L('getlocal3'), L('pushbyte', 57), L('ifgt', 'BS'),
@@ -2011,11 +2016,9 @@ def patch_abc(abc):
         L('getlocal0'), L('getlocal', 4), L('callproperty', m_hits, 1), L('iffalse', 'REJ'),
         L('getlocal0'), L('getlocal', 4), L('initproperty', fmlSearch),
         L('jump', 'RF'),
-        # no mod would be left: E opens the highlighted entry, anything else is refused with a sound (still handled,
-        # so a top-row 3 never reaches the main menu's account button)
-        ('REJ', 'getlocal3'), L('pushbyte', 4), L('ifne', 'DENY'),
-        L('pushbyte', 2), L('returnvalue'),
-        ('DENY', 'getlocal0'), L('getproperty', parentP), L('coerce_a'), L('setlocal2'),
+        # no mod would be left: refused with a sound (still handled, so a top-row 3 never reaches the main menu's
+        # account button)
+        ('REJ', 'getlocal0'), L('getproperty', parentP), L('coerce_a'), L('setlocal2'),
         L('getlocal2'), L('iffalse', 'YES'),
         L('getlocal2'), L('findpropstrict', geFind), L('getlex', geLex), L('getproperty', geCall),
         L('pushstring', s_snd), L('pushstring', s_deny), L('newarray', 1), L('constructprop', geNew, 3),
@@ -2045,8 +2048,30 @@ def patch_abc(abc):
         L('getlocal0'), L('pushnull'), L('initproperty', slot),
         L('callpropvoid', m_tell, 2),
         (lab, 'nop')]
+    fmlMX, fmlMY, fmlMvT, fmlMSeen, fmlHSig, fmlHFT = (nm('fmlMX'), nm('fmlMY'), nm('fmlMvT'), nm('fmlMSeen'),
+                                                        nm('fmlHSig'), nm('fmlHFT'))
+    for f, t in ((fmlMX, t_num), (fmlMY, t_num), (fmlMvT, t_num), (fmlMSeen, t_bool), (fmlHSig, 0), (fmlHFT, t_num)):
+        M.add_slot(c, ci, f, t, 0, 0)
+    hmx, hmy = pubn('mouseX'), pubn('mouseY')
+    d_hmin = c.double(0.01)
+    hnow = [L('findpropstrict', getTimer), L('callproperty', getTimer, 0), L('convert_d')]
     ui = [
-        L('getlocal0'), L('pushfalse'), L('initproperty', fmlNoRs),
+        # hold (13): the mouse moved within HINT_DELAY_MS (14 = stage). The first position seen is only stored.
+        L('pushfalse'), L('setlocal', 13),
+        L('getlocal0'), L('getproperty', stageP), L('coerce_a'), L('setlocal', 14),
+        L('getlocal', 14), L('iffalse', 'HM9'),
+        L('getlocal0'), L('getproperty', fmlMSeen), L('iffalse', 'HMV'),
+        L('getlocal', 14), L('getproperty', hmx), L('getlocal0'), L('getproperty', fmlMX), L('ifne', 'HMV'),
+        L('getlocal', 14), L('getproperty', hmy), L('getlocal0'), L('getproperty', fmlMY), L('ifeq', 'HM1'),
+        ('HMV', 'getlocal0'), L('getproperty', fmlMSeen), L('iffalse', 'HMS'),
+        L('getlocal0'), *hnow, L('initproperty', fmlMvT),
+        ('HMS', 'getlocal0'), L('pushtrue'), L('initproperty', fmlMSeen),
+        L('getlocal0'), L('getlocal', 14), L('getproperty', hmx), L('convert_d'), L('initproperty', fmlMX),
+        L('getlocal0'), L('getlocal', 14), L('getproperty', hmy), L('convert_d'), L('initproperty', fmlMY),
+        ('HM1', 'getlocal0'), L('getproperty', fmlMvT), L('pushbyte', 0), L('ifngt', 'HM9'),
+        *hnow, L('getlocal0'), L('getproperty', fmlMvT), L('subtract'), L('pushshort', HINT_DELAY_MS), L('ifge', 'HM9'),
+        L('pushtrue'), L('setlocal', 13),
+        ('HM9', 'getlocal0'), L('pushfalse'), L('initproperty', fmlNoRs),
         L('getlocal0'), L('getproperty', fmlRen), L('iffalse', 'RC'),
         L('getlocal0'), L('getproperty', fmlFeat), L('iffalse', 'RCX'),
         L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('iflt', 'RC'),
@@ -2132,7 +2157,8 @@ def patch_abc(abc):
         ('CP', 'getlocal0'), L('getproperty', fmlMods), L('iffalse', 'COFF'),
         L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('ifge', 'COFF'),
         L('getlocal0'), L('getproperty', fmlSort), L('convert_i'), L('pushbyte', CAT_SORT), L('ifne', 'COFF'),
-        # no Change category on a favorite in the Favorites category
+        # no Change category on a favorite in the Favorites category (kept as it is while the mouse moves)
+        L('getlocal', 13), L('iftrue', 'RP'),
         L('getlocal0'), L('callproperty', m_cshow, 0), L('iftrue', 'CS'),
         L('getlocal0'), L('getproperty', fmlCPrompt), L('iffalse', 'RP'),
         L('getlocal1'), L('pushshort', CAT_ACTION), L('pushtrue'), L('callpropvoid', removeB, 2),
@@ -2193,9 +2219,50 @@ def patch_abc(abc):
         L('getlocal0'), L('getproperty', fmlRPrompt), L('iffalse', 'TITLE'),
         L('getlocal1'), L('pushshort', RST_ACTION), L('pushtrue'), L('callpropvoid', removeB, 2),
         L('getlocal0'), L('pushfalse'), L('initproperty', fmlRPrompt),
-        ('TITLE', 'getlocal0'), L('callpropvoid', m_fpr, 0),
+        # the game's "E Select" / "X Toggle Hide Menu" off while the search list has the focus (12 menu, 13 bar)
+        ('TITLE', 'getlocal0'), L('getproperty', fmlFeat), L('iffalse', 'TTL2'),
+        L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('ifge', 'TTL2'),
+        L('getlocal0'), L('getproperty', parentP), L('coerce_a'), L('setlocal', 12),
+        L('getlocal', 12), L('iffalse', 'TTL2'),
+        L('pushstring', s_ifm), L('getlocal', 12), L('in'), L('iffalse', 'TTL2'),
+        L('getlocal', 12), L('getproperty', ifmP), L('coerce_a'), L('setlocal', 12),
+        L('getlocal', 12), L('iffalse', 'TTL2'),
+        L('getlocal', 12), L('pushbyte', GAME_USE_ACTION), L('pushtrue'), L('callpropvoid', removeB, 2),
+        L('getlocal', 12), L('pushbyte', GAME_HIDE_ACTION), L('pushtrue'), L('callpropvoid', removeB, 2),
+        ('TTL2', 'getlocal0'), L('callpropvoid', m_fpr, 0),
+        L('getlocal', 13), L('iftrue', 'HZ'),
         L('getlocal0'), L('callpropvoid', m_rpr, 0),
         L('getlocal0'), L('callpropvoid', m_hpr, 0),
+        # 14 = the row prompts' state; changed soon after the mouse moved (Mods list with the focus): fade the bar in
+        ('HZ', 'getlocal0'), L('getproperty', fmlRnPr), L('convert_s'), L('pushstring', s_q), L('add'),
+        L('getlocal0'), L('getproperty', fmlHdPr), L('convert_s'), L('add'), L('pushstring', s_q), L('add'),
+        L('getlocal0'), L('getproperty', fmlCPrompt), L('convert_s'), L('add'), L('coerce_a'), L('setlocal', 14),
+        L('getlocal', 14), L('getlocal0'), L('getproperty', fmlHSig), L('ifstricteq', 'HF0'),
+        L('getlocal0'), L('getlocal', 14), L('initproperty', fmlHSig),
+        L('getlocal0'), L('getproperty', fmlFeat), L('iffalse', 'HF0'),
+        L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('ifge', 'HF0'),
+        L('getlocal0'), L('getproperty', fmlMvT), L('pushbyte', 0), L('ifngt', 'HF0'),
+        *hnow, L('getlocal0'), L('getproperty', fmlMvT), L('subtract'), L('pushshort', HINT_MOUSE_MS), L('ifge', 'HF0'),
+        L('getlocal0'), *hnow, L('initproperty', fmlHFT),
+        # the fade (12 = the bar): runs while fmlHFT is set; leaving the list ends it at full alpha (alpha 0 from
+        # the Main Menu Customization case is left alone)
+        ('HF0', 'getlocal0'), L('getproperty', fmlHFT), L('pushbyte', 0), L('ifngt', 'HFE'),
+        L('getlocal0'), L('getproperty', parentP), L('coerce_a'), L('setlocal', 12),
+        L('getlocal', 12), L('iffalse', 'HFX'),
+        L('pushstring', s_ifm), L('getlocal', 12), L('in'), L('iffalse', 'HFX'),
+        L('getlocal', 12), L('getproperty', ifmP), L('coerce_a'), L('setlocal', 12),
+        L('getlocal', 12), L('iffalse', 'HFX'),
+        L('getlocal0'), L('getproperty', fmlFeat), L('iffalse', 'HFC'),
+        L('getlocal0'), L('getproperty', locked), L('pushbyte', 0), L('ifge', 'HFC'),
+        *hnow, L('getlocal0'), L('getproperty', fmlHFT), L('subtract'), L('pushshort', HINT_FADE_MS), L('divide'),
+        L('convert_d'), L('coerce_a'), L('setlocal', 14),
+        L('getlocal', 14), L('pushbyte', 1), L('ifge', 'HFC'),
+        L('getlocal', 12), L('getlocal', 14), L('convert_d'), L('pushdouble', d_hmin), L('add'), L('setproperty', alphaP),
+        L('jump', 'HFE'),
+        ('HFC', 'getlocal', 12), L('getproperty', alphaP), L('pushbyte', 0), L('ifngt', 'HFX'),
+        L('getlocal', 12), L('pushbyte', 1), L('setproperty', alphaP),
+        ('HFX', 'getlocal0'), L('pushbyte', 0), L('initproperty', fmlHFT),
+        ('HFE', 'nop'),
         L('getlocal0'), L('getproperty', fmlFeat), L('iffalse', 'END'),
         L('getlocal0'), L('getproperty', fmlTBase), L('iffalse', 'END'),
         L('getlocal0'), L('getproperty', fmlTShow), L('iftrue', 'TS0'),
@@ -2574,7 +2641,20 @@ def patch_abc(abc):
         L('getlocal0'), L('getproperty', fmlSort), L('convert_i'), L('pushbyte', CAT_SORT), L('ifne', 'NHV'),
         L('pushstring', s_hcat), L('getlocal', 4), L('in'), L('iffalse', 'NHV'),
         L('getlocal', 4), L('getproperty', fmlHCatP), L('convert_i'), L('pushbyte', 0), L('iflt', 'NHV'),
-        L('pushstring', s_hv1), L('add'), *nlabel(REN_IDX, s_renp, 'HV'), L('add'), L('pushstring', s_f3), L('add'),
+        L('pushstring', s_hv1), L('add'), *nlabel(REN_IDX, s_renp, 'HV'), L('add'),
+        # a category the user added: "Rename/Delete" (fmlNames after their names: n - NUM_CATS + CCNT_IDX + 1)
+        L('getlocal', 4), L('getproperty', fmlHCatP), L('convert_i'), L('pushbyte', NUM_CATS), L('iflt', 'HVE'),
+        L('pushstring', s_slash), L('add'),
+        L('pushstring', s_delw),
+        L('getlocal0'), L('getproperty', fmlNames), L('iffalse', 'HVD'),
+        L('getlocal0'), L('getproperty', fmlNames), L('getproperty', length),
+        L('getlocal0'), L('callproperty', m_ncat, 0), L('pushbyte', NUM_CATS), L('subtract'),
+        L('pushbyte', CCNT_IDX + 1), L('add'), L('convert_i'), L('ifngt', 'HVD'),
+        L('pop'), L('getlocal0'), L('getproperty', fmlNames),
+        L('getlocal0'), L('callproperty', m_ncat, 0), L('pushbyte', NUM_CATS), L('subtract'),
+        L('pushbyte', CCNT_IDX + 1), L('add'), L('convert_i'), L('getproperty', late), L('convert_s'),
+        ('HVD', 'add'),
+        ('HVE', 'pushstring', s_f3), L('add'),
         ('NHV', 'setproperty', htmlP),
         # aligned like the mod names (left, right in Arabic), then measured; no "shrink" (it would scale the larger
         # letter back down to the row's field; a later mod row gets it again from fmlApplyTo)
@@ -4318,7 +4398,7 @@ def patch_abc(abc):
     M.add_method(c, ci, m_tell, [any_t, any_t], void, tell, 8, 4, lbody, 'ft2_')
     M.add_method(c, ci, m_parse, [any_t], void, parse, 8, 10, lbody, 'fq_')
     M.add_method(c, ci, m_key, [any_t], any_t, key, 8, 7, lbody, 'fk_')
-    M.add_method(c, ci, m_ui, [], void, ui, 12, 12, lbody, 'fi_')
+    M.add_method(c, ci, m_ui, [], void, ui, 12, 15, lbody, 'fi_')
     M.add_method(c, ci, m_frame, [any_t], void, frame, 6, 6, lbody, 'fz_')
 
     # fmlGov(e): every frame. At MENU_FPS a plain timeline clip (class MovieClip itself: the unnamed animation
@@ -4765,6 +4845,30 @@ def patch_abc(abc):
         L('setproperty', widthP)], 'h8_')
     b['code'], _ = abcrt.encode(ins)
     b['max_stack'] = max(b['max_stack'], 7)
+
+    # hook 12: OptionListModule.onOptionSelectionChanged(e) starts with
+    #   if (e.target === mcOptionList) { updateDescriptionText(mcOptionList.dataProvider[e.index]); return; }
+    # W3ScrollingList's moveUp / moveDown / handleInput send a second INDEX_CHANGE whose itemData is
+    # getRendererAt(selectedIndex) without the scroll position: after the list scrolls, that is the data of a row
+    # further down (or null), and it came after CLIK's right one, so the description showed the wrong row or none.
+    b = c.body('OptionListModule::onOptionSelectionChanged')
+    ins = abcrt.decode(b['code'])
+    if [op_name(x) for x in ins[:2]] != ['getlocal0', 'pushscope']:
+        raise PatchError('onOptionSelectionChanged: unexpected start')
+    oins = [x for k in ('OptionListModule::configUI', 'OptionListModule::lastMoveWasMouse set')
+            for x in abcrt.decode(c.body(k)['code'])]
+    optListP = next(x[2][0] for x in oins if op_name(x) == 'getproperty' and abc.mn(x[2][0]) == 'mcOptionList')
+    updDesc = next(x[2][0] for x in ins if op_name(x) == 'callpropvoid' and abc.mn(x[2][0]) == 'updateDescriptionText')
+    targetP, indexP = pubn('target'), pubn('index')
+    ins = insert_at(ins, 2, [L('getlocal1'), L('getproperty', targetP),
+                             L('getlocal0'), L('getproperty', optListP), L('strictequals'), L('iffalse', 'GO'),
+                             L('getlocal0'),
+                             L('getlocal0'), L('getproperty', optListP), L('getproperty', dprov),
+                             L('getlocal1'), L('getproperty', indexP), L('getproperty', abc_late(c)),
+                             L('callpropvoid', updDesc, 1), L('returnvoid'),
+                             ('GO', 'nop')], 'h12_')
+    b['code'], _ = abcrt.encode(ins)
+    b['max_stack'] = max(b['max_stack'], 3)
 
     # IngameMenu.fmlSetData(s): from the script (Full Mods List store) -> menuListModule.fmlParse(s)
     gi = c.cls('IngameMenu')
